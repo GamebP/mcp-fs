@@ -74,6 +74,28 @@ Use the absolute path of the Python that has `mcp` installed. On Windows that
 is your venv `Scripts\python.exe`, or the system Python if you installed the
 packages there.
 
+### Which machine runs which server
+
+A stdio server runs on the machine where the chat app runs, not on the machine
+you want to look at.
+
+| You want to see | Run this server | Where |
+|---|---|---|
+| The disk of the app machine | `local-fs` | on the app machine |
+| The disk of another PC | `remote-fs` | on the app machine, pointed at the other PC |
+
+So with the app on Windows and the files on CachyOS, add `remote-fs` on Windows
+with `SSH_HOST` set to the CachyOS IP. CachyOS only needs an SSH server:
+
+```bash
+sudo pacman -S --needed openssh
+sudo systemctl enable --now sshd
+ip -4 addr show | grep inet     # note the LAN address
+```
+
+If you run the app on CachyOS itself, use `local-fs` there instead, with
+`FS_ROOT=/home/sky`.
+
 ## 4. Tools you get
 
 `local-fs`: `where`, `info`, `list_dir`, `read_text`, `write_text`, `find`,
