@@ -101,8 +101,42 @@ If you run the app on CachyOS itself, use `local-fs` there instead, with
 `local-fs`: `where`, `info`, `list_dir`, `read_text`, `write_text`, `find`,
 `grep_text`, `move`.
 
-`remote-fs`: `remote_who`, `remote_list`, `remote_read`, `remote_download`,
-`remote_upload`, `remote_run`.
+`remote-fs`, files: `remote_who`, `remote_list`, `remote_read`,
+`remote_download`, `remote_upload`, `remote_run`.
+
+`remote-fs`, virtual machines (needs libvirt access, no root):
+
+| Tool | What it does |
+|---|---|
+| `vm_state` | List every VM and its state |
+| `vm_info` | CPU, memory and state of one VM |
+| `vm_screenshot` | Save the VM screen as a PNG on this PC |
+| `vm_key` | Send keys: `'ENTER'`, `'DOWN DOWN ENTER'`, `'LEFTCTRL LEFTALT DELETE'` |
+| `vm_action` | start, shutdown, destroy, reboot, reset, suspend, resume |
+
+`remote-fs`, desktop of the second PC:
+
+| Tool | What it does |
+|---|---|
+| `desktop_screenshot` | Save the Linux desktop as a PNG on this PC |
+| `desktop_type` | Type text into the focused window (needs ydotool or wtype) |
+| `open_terminal` | Open a terminal window there and run one command in it |
+
+`desktop_screenshot` works on KDE Wayland. The server sets `XDG_RUNTIME_DIR`,
+`WAYLAND_DISPLAY`, `DBUS_SESSION_BUS_ADDRESS` and `QT_QPA_PLATFORM` itself,
+because an SSH session starts without them. `desktop_type` needs `ydotool` or
+`wtype`; on CachyOS neither is installed yet:
+
+```bash
+sudo pacman -S --needed ydotool wtype
+```
+
+All commands run through `bash -lc`, so bash syntax works even when the login
+shell on that PC is fish.
+
+`vm_key` sends one press per word. Words joined by `+` go down together. Names
+are Linux key names without the `KEY_` prefix, so `ENTER`, `DOWN`, `F10`,
+`LEFTCTRL`, `DELETE`.
 
 ## 5. Safety notes
 
