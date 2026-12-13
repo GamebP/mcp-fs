@@ -125,7 +125,7 @@ If you run the app on CachyOS itself, use `local-fs` there instead, with
 `desktop_screenshot` works on KDE Wayland. The server sets `XDG_RUNTIME_DIR`,
 `WAYLAND_DISPLAY`, `DBUS_SESSION_BUS_ADDRESS` and `QT_QPA_PLATFORM` itself,
 because an SSH session starts without them. `desktop_type` needs `ydotool` or
-`wtype`; on CachyOS neither is installed yet:
+`wtype`. Install them if they are missing:
 
 ```bash
 sudo pacman -S --needed ydotool wtype
@@ -148,3 +148,48 @@ are Linux key names without the `KEY_` prefix, so `ENTER`, `DOWN`, `F10`,
   into a chat or commit it. A key file is better than a password.
 - The second PC needs an SSH server: `sudo pacman -S openssh; sudo systemctl
   enable --now sshd` on CachyOS, or the "OpenSSH Server" feature on Windows.
+- `service_action`, `journal_tail`, `kernel_log` and `vm_log` call `sudo -n`.
+  The SSH user needs passwordless sudo, or those four tools fail.
+
+## 6. Full tool list
+
+`remote-fs` has 54 tools. One SSH connection stays open and every tool shares
+it, so a call costs about 40 ms instead of about one second.
+
+| Group | Tools |
+|---|---|
+| Files | `remote_who`, `remote_list`, `remote_read`, `remote_write`, `remote_mkdir`, `remote_download`, `remote_upload`, `file_type`, `remote_tree`, `find_files`, `grep_files` |
+| Shell | `remote_run`, `batch` |
+| System | `sys_info`, `disk_usage`, `cpu_load`, `mem_info`, `gpu_info`, `net_info`, `users_sessions`, `processes`, `kernel_log` |
+| Services | `services_running`, `service_status`, `service_action`, `journal_tail` |
+| Packages | `pkgs_installed`, `pkg_info`, `pkg_search` |
+| Virtual machines | `vm_state`, `vm_info`, `vm_screenshot`, `vm_key`, `vm_action`, `vm_log`, `vm_dumpxml`, `vm_define` |
+| Desktop | `desktop_screenshot`, `desktop_type`, `notify`, `clipboard_get`, `clipboard_set`, `open_terminal` |
+| Konsole | `konsole_sessions`, `konsole_enable_dbus`, `konsole_run`, `konsole_exec`, `konsole_send`, `konsole_read`, `konsole_tabs`, `konsole_tab_new`, `konsole_tab_focus`, `konsole_tab_close`, `konsole_restart` |
+
+`batch` takes a list of commands and returns every output in one call. Use it
+when you want many facts at once.
+
+### Konsole: one window, many tabs
+
+The server starts one Konsole window of its own (`mcp-shell`) with the default
+profile, so the title reads `~ : fish - Konsole` on this PC. It never types into
+a window that you use. The window is cached in `~/.cache/mcp-konsole.pid` and
+`~/.cache/mcp-konsole.svc`.
+
+- `konsole_exec command tab=1` types a command into tab 1 of that window and
+  returns the output with the exit code. The shell is fish or bash, detected per
+  tab, so `$status` and `$?` both give the right code.
+- `konsole_tab_new title=work` opens a new tab in the same window.
+- `konsole_tabs` shows every tab: number, title and shell.
+- `konsole_tab_focus tab=2` makes that tab active.
+- `konsole_tab_close tab=2` sends `exit` to that tab.
+- `konsole_restart` restarts the whole window (tabs are lost).
+
+Each tab keeps its own folder, variables and running programs, so one tab can
+sit in a build folder while another watches a log.
+
+Konsole blocks its DBus API by default. Call `konsole_enable_dbus` once, then
+close every Konsole window and open one again. `konsole_run` types a command
+into a live session, `konsole_send` types raw text, `konsole_read` returns the
+visible text.
