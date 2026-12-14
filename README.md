@@ -119,6 +119,8 @@ If you run the app on CachyOS itself, use `local-fs` there instead, with
 | `vm_mount` | Mount a stopped VM disk read-only and read Windows files |
 | `win_exec` | Run a command inside Windows through the QEMU agent |
 | `net_find` | Find the IP of a VM: agent, lease, then ARP |
+| `vm_do` | Run any `vm.sh` action on the second PC in one call |
+| `vm_look` | State, counters and a saved screenshot in one call |
 
 `remote-fs`, desktop of the second PC:
 
@@ -193,8 +195,42 @@ table of the host, and returns the first address it finds.
 
 ## 6. Full tool list
 
-`remote-fs` has 61 tools. One SSH connection stays open and every tool shares
+`remote-fs` has 71 tools. One SSH connection stays open and every tool shares
 it, so a call costs about 40 ms instead of about one second.
+
+Every VM action also lives in one shell helper on the second PC,
+`~/mcp-fs/vm.sh`. Two tools drive it, so you do not need a new script on the
+app machine for each step:
+
+| Tool | What it does |
+|---|---|
+| `vm_do` | Run one helper action: `vm_do action="help"`, `vm_do action="watch" args=["win11i","6"]` |
+| `vm_look` | State, screen hash, disk and CPU in one call, and save the PNG here |
+| `vm_send` | Type one line and press Enter in one call (never split those two) |
+| `vm_click` | Click a point in guest pixels; the screen size is read from a fresh shot |
+| `vm_boot` | Set the boot order (`hd` or `cdrom`), restart, wait |
+| `vm_agent` | Is the QEMU guest agent answering? Prints the install path if not |
+| `vm_bg` | Start long work in the background and return a job id |
+| `vm_job` | Running or finished, plus the last log lines |
+| `vm_deps` | Which host tools the helper needs, and which are missing |
+| `vm_toolkit` | Our detection check: host and VM XML, scored OK/WARN/FAIL (`docs/TOOLKIT.md`) |
+
+The helper actions: `help`, `list`, `state`, `shot`, `watch`, `type`, `keys`,
+`start`, `stop`, `reset`, `net`, `exec`, `safe`, `mount`, `umount`, `log`,
+`send`, `click`, `boot`, `agent`, `bg`, `job`, `deps`.
+Every way a step broke in the 14 Dec session, and the call that fixes it, is in
+`docs/VM-HICCUPS.md`.
+`vm.sh help` prints them all with the VM list, so the file carries its own
+instructions. The VM tools in `server.py` (`vm_key`, `vm_type`, `vm_watch`,
+`win_exec`, `vm_safe_boot`, `vm_mount`, `net_find`) call `vm.sh`, so there is
+one implementation and one keymap, not two. You can also run it by hand on
+that PC:
+
+```bash
+~/mcp-fs/vm.sh help
+~/mcp-fs/vm.sh watch win11i 6
+~/mcp-fs/vm.sh type win11i 'hello'
+```
 
 | Group | Tools |
 |---|---|
