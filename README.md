@@ -113,6 +113,12 @@ If you run the app on CachyOS itself, use `local-fs` there instead, with
 | `vm_screenshot` | Save the VM screen as a PNG on this PC |
 | `vm_key` | Send keys: `'ENTER'`, `'DOWN DOWN ENTER'`, `'LEFTCTRL LEFTALT DELETE'` |
 | `vm_action` | start, shutdown, destroy, reboot, reset, suspend, resume |
+| `vm_type` | Type a whole string into the VM, then send named keys |
+| `vm_watch` | Screenshot and counters twice: is it slow or hung? |
+| `vm_safe_boot` | Set or clear Windows Safe Mode, then restart |
+| `vm_mount` | Mount a stopped VM disk read-only and read Windows files |
+| `win_exec` | Run a command inside Windows through the QEMU agent |
+| `net_find` | Find the IP of a VM: agent, lease, then ARP |
 
 `remote-fs`, desktop of the second PC:
 
@@ -138,6 +144,32 @@ shell on that PC is fish.
 are Linux key names without the `KEY_` prefix, so `ENTER`, `DOWN`, `F10`,
 `LEFTCTRL`, `DELETE`.
 
+`vm_type` types a full string in one call, with a short gap between presses:
+letters, digits and the usual symbols, `\n` for Enter and `\t` for Tab. It
+sends the whole string in one SSH call, so a 20 character password takes about
+a second. Add `keys` to press extra keys after the text, for example
+`keys="ENTER"`.
+
+`vm_watch` takes a screenshot and the disk and CPU counters, waits, then takes
+them again. It then says which one is true: working, repainting only, or hung.
+A hung Windows burns CPU with a still screen and no disk writes.
+
+`vm_safe_boot name=win11` sets Safe Mode in the boot record and restarts, so one
+call is enough. `vm_safe_boot name=win11 enable=false` clears it again. Both
+need the QEMU guest agent running in Windows.
+
+`win_exec name=win11 command="ver"` runs one command through the QEMU guest
+agent. It needs no login and no network. `vm_safe_boot` uses it too.
+
+`vm_mount` mounts the disk of a stopped VM on CachyOS, read-only, and reads the
+files inside. `vm_mount name=win11` mounts and lists the disk root,
+`vm_mount name=win11 path="Windows/System32/LogFiles/Srt/SrtTrail.txt"` prints
+one file, and `vm_mount name=win11 unmount=true` releases it. Start the VM only
+after you unmount.
+
+`net_find` asks the guest agent first, then the DHCP lease table, then the ARP
+table of the host, and returns the first address it finds.
+
 ## 5. Safety notes
 
 - `FS_ROOT` is a hard limit for `local-fs`. Paths outside it are refused, not
@@ -148,18 +180,26 @@ are Linux key names without the `KEY_` prefix, so `ENTER`, `DOWN`, `F10`,
   into a chat or commit it. A key file is better than a password.
 - The second PC needs an SSH server: `sudo pacman -S openssh; sudo systemctl
   enable --now sshd` on CachyOS, or the "OpenSSH Server" feature on Windows.
-- `service_action`, `journal_tail`, `kernel_log` and `vm_log` call `sudo -n`.
-  The SSH user needs passwordless sudo, or those four tools fail.
+- Root tools run as root when the SSH user has passwordless sudo. This PC
+  already does: `sky` has `(ALL) NOPASSWD: ALL`, so `root_check` answers
+  `root` and no password is stored anywhere.
+- `service_action`, `journal_tail`, `kernel_log`, `vm_log` and `root_check` use
+  the `SUDO` prefix. It is `sudo -n`, which never asks. A missing right fails
+  at once and never hangs.
+- If sudo ever starts asking for a password, set `SUDO_PASSWORD` in the server
+  env. The server then uses `sudo -S` and feeds the password on stdin, so it
+  works and the password does not show in `ps`. Remove it again once
+  passwordless sudo is back.
 
 ## 6. Full tool list
 
-`remote-fs` has 54 tools. One SSH connection stays open and every tool shares
+`remote-fs` has 61 tools. One SSH connection stays open and every tool shares
 it, so a call costs about 40 ms instead of about one second.
 
 | Group | Tools |
 |---|---|
 | Files | `remote_who`, `remote_list`, `remote_read`, `remote_write`, `remote_mkdir`, `remote_download`, `remote_upload`, `file_type`, `remote_tree`, `find_files`, `grep_files` |
-| Shell | `remote_run`, `batch` |
+| Shell | `remote_run`, `batch`, `root_check` |
 | System | `sys_info`, `disk_usage`, `cpu_load`, `mem_info`, `gpu_info`, `net_info`, `users_sessions`, `processes`, `kernel_log` |
 | Services | `services_running`, `service_status`, `service_action`, `journal_tail` |
 | Packages | `pkgs_installed`, `pkg_info`, `pkg_search` |

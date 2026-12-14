@@ -3,6 +3,7 @@
 Set SSH_HOST and SSH_USER. Then one of:
   SSH_KEY=<path to private key>      or      SSH_PASSWORD=<password>
 Optional: SSH_PORT (default 22).
+Optional: SUDO_PASSWORD=<sudo password>  # only if sudo still asks for one
 
 Everything runs through `bash -lc`, so bash syntax works even when the login
 shell on that PC is fish. Graphical tools set the KDE Wayland session env
@@ -11,6 +12,8 @@ themselves, because an SSH session starts without it.
 
 from __future__ import annotations
 
+import base64
+import json
 import os
 import shlex
 import stat
@@ -27,7 +30,12 @@ USER = os.environ.get("SSH_USER", "")
 KEY = os.environ.get("SSH_KEY", "")
 PASSWORD = os.environ.get("SSH_PASSWORD", "")
 VIRSH = "virsh -c qemu:///system"
-SUDO = "sudo -n "
+
+# Root work. `-n` never asks, so a missing right fails at once instead of
+# hanging on a prompt. If the account still needs a password, set
+# SUDO_PASSWORD and we feed it on stdin with `-S`; it never shows in `ps`.
+SUDO_PASSWORD = os.environ.get("SUDO_PASSWORD", "")
+SUDO = "sudo -S -p '' " if SUDO_PASSWORD else "sudo -n "
 
 mcp = MCPServer("remote-fs")
 
@@ -80,9 +88,13 @@ def _sftp() -> paramiko.SFTPClient:
     return _FTP
 
 
-def _run(cmd: str, timeout: int = 90) -> tuple[int, str]:
+def _run(cmd: str, timeout: int = 90, feed: str = "") -> tuple[int, str]:
     c = _client()
     _in, out, err = c.exec_command(cmd, timeout=timeout)
+    if feed:
+        _in.write(feed)
+        _in.flush()
+        _in.channel.shutdown_write()
     text = out.read(4 << 20).decode("utf-8", "replace")
     bad = err.read(4 << 20).decode("utf-8", "replace")
     return out.channel.recv_exit_status(), (text + bad)
@@ -90,7 +102,57 @@ def _run(cmd: str, timeout: int = 90) -> tuple[int, str]:
 
 def _bash(cmd: str, timeout: int = 90) -> tuple[int, str]:
     """Run a bash command. The login shell on that PC may be fish, so be explicit."""
-    return _run(f"bash -lc {shlex.quote(cmd)}", timeout)
+    feed = SUDO_PASSWORD + "\n" if SUDO_PASSWORD and SUDO in cmd else ""
+    return _run(f"bash -lc {shlex.quote(cmd)}", timeout, feed)
+
+
+def _ga(name: str, payload: dict, timeout: int = 20) -> tuple[dict | None, str]:
+    """One call to the QEMU guest agent. Returns (return value, error text)."""
+    body = shlex.quote(json.dumps(payload))
+    code, out = _run(
+        f"{VIRSH} qemu-agent-command {shlex.quote(name)} --timeout {timeout} {body}",
+        timeout + 10,
+    )
+    if code != 0:
+        return None, out.strip()
+    try:
+        data = json.loads(out)
+    except ValueError:
+        return None, out.strip()
+    if "error" in data:
+        return None, str(data["error"].get("desc", data["error"]))
+    return data.get("return", {}), ""
+
+
+def _win_exec(name: str, command: str, timeout_s: int = 30) -> tuple[dict | None, str]:
+    """Run one cmd.exe command inside Windows through the guest agent."""
+    reply, err = _ga(
+        name,
+        {
+            "execute": "guest-exec",
+            "arguments": {"path": "cmd.exe", "arg": ["/c", command], "capture-output": True},
+        },
+    )
+    if reply is None:
+        return None, err
+    pid = reply.get("pid")
+    if pid is None:
+        return None, f"no pid in the reply: {reply}"
+    deadline = time.time() + timeout_s
+    while time.time() < deadline:
+        status, err = _ga(name, {"execute": "guest-exec-status", "arguments": {"pid": pid}})
+        if status is None:
+            return None, err
+        if status.get("exited"):
+            out = base64.b64decode(status.get("out-data") or "").decode("utf-8", "replace")
+            bad = base64.b64decode(status.get("err-data") or "").decode("utf-8", "replace")
+            return {"exitcode": status.get("exitcode", -1), "out": out, "err": bad}, ""
+        time.sleep(0.4)
+    return None, f"the command did not finish in {timeout_s}s"
+
+
+# VM name -> {nbd, mnt, part} for disks mounted by vm_mount.
+_MOUNTS: dict[str, dict[str, str]] = {}
 
 
 # Graphical session env for KDE on Wayland. Needed when we come in over SSH.
@@ -134,6 +196,14 @@ def _upload(local_path: str, remote: str) -> str:
 def remote_who() -> str:
     """Show which PC this server talks to."""
     return f"{USER}@{HOST}:{PORT}"
+
+
+@mcp.tool()
+def root_check() -> str:
+    """Prove that root commands run with no prompt, and show how sudo gets its right."""
+    how = "password from SUDO_PASSWORD" if SUDO_PASSWORD else "passwordless sudo -n"
+    code, out = _bash(f"{SUDO}id -un; {SUDO}test -r /etc/shadow && echo shadow=readable")
+    return f"how={how}\nexit={code}\n{out.strip()}"
 
 
 @mcp.tool()
@@ -489,6 +559,280 @@ def vm_define(xml_path: str) -> str:
     """Define or update a VM from an XML file on that PC."""
     code, out = _run(f"{VIRSH} define {shlex.quote(xml_path)}")
     return f"exit={code}\n{out.strip()}"
+
+
+_KEYMAP = {
+    " ": "KEY_SPACE",
+    "\n": "KEY_ENTER",
+    "\t": "KEY_TAB",
+    "-": "KEY_MINUS",
+    "=": "KEY_EQUAL",
+    ".": "KEY_DOT",
+    ",": "KEY_COMMA",
+    "/": "KEY_SLASH",
+    "\\": "KEY_BACKSLASH",
+    ";": "KEY_SEMICOLON",
+    "'": "KEY_APOSTROPHE",
+    "[": "KEY_LEFTBRACE",
+    "]": "KEY_RIGHTBRACE",
+    "`": "KEY_GRAVE",
+}
+_SHIFTED = {
+    "!": "1", "@": "2", "#": "3", "$": "4", "%": "5", "^": "6",
+    "&": "7", "*": "8", "(": "9", ")": "0", "_": "-", "+": "=",
+    ":": ";", '"': "'", "<": ",", ">": ".", "?": "/", "{": "[",
+    "}": "]", "|": "\\", "~": "`",
+}
+
+
+def _plain_key(ch: str) -> str:
+    if ch.isalpha():
+        return "KEY_" + ch.upper()
+    if ch.isdigit():
+        return "KEY_" + ch
+    return _KEYMAP.get(ch, "")
+
+
+def _key_group(ch: str) -> str:
+    if ch in _SHIFTED:
+        return "KEY_LEFTSHIFT " + _plain_key(_SHIFTED[ch])
+    return _plain_key(ch)
+
+
+def _sample_vm(name: str) -> tuple[str, int, int]:
+    """Screenshot hash, disk request count and CPU time for one moment."""
+    art = f"/tmp/{name}-watch.png"
+    _run(f"{VIRSH} screenshot {shlex.quote(name)} {shlex.quote(art)}")
+    cmd = (
+        f"md5sum {shlex.quote(art)} 2>/dev/null | cut -d' ' -f1; "
+        f"{VIRSH} domstats {shlex.quote(name)} --block 2>/dev/null | grep -E '\\.(rd|wr)\\.reqs' | cut -d= -f2; "
+        f"{VIRSH} domstats {shlex.quote(name)} --cpu-total 2>/dev/null | grep cpu.time | cut -d= -f2"
+    )
+    code, out = _bash(cmd, 60)
+    rows = [r.strip() for r in out.splitlines() if r.strip()]
+    digest = rows[0] if rows else ""
+    nums = [int(r) for r in rows[1:] if r.isdigit()]
+    cpu = nums[-1] if nums else 0
+    disk = sum(nums[:-1]) if len(nums) > 1 else 0
+    return digest, disk, cpu
+
+
+@mcp.tool()
+def vm_type(name: str, text: str = "", keys: str = "", delay_ms: int = 40) -> str:
+    """Type a whole string into a VM, for logins and commands.
+
+    `text` types every character of the string, newline sends Enter.
+    `keys` sends named presses after the text: 'ENTER', 'TAB TAB ENTER',
+    'LEFTCTRL+LEFTALT+DELETE'. One SSH call sends the lot, with a small delay
+    between presses so Windows keeps up.
+    """
+    groups = []
+    for ch in text:
+        group = _key_group(ch)
+        if not group:
+            return f"cannot type this character: {ch!r}"
+        groups.append(group)
+    for press in keys.split():
+        parts = [k.strip().upper() for k in press.split("+") if k.strip()]
+        if not parts:
+            continue
+        groups.append(" ".join(p if p.startswith("KEY_") else "KEY_" + p for p in parts))
+    if not groups:
+        return "nothing to type"
+    gap = max(10, min(int(delay_ms), 500)) / 1000
+    items = " ".join(shlex.quote(g) for g in groups)
+    cmd = (
+        f"for p in {items}; do "
+        f"virsh -c qemu:///system send-key {shlex.quote(name)} $p >/dev/null 2>&1 "
+        f'|| {{ echo "failed on $p"; exit 1; }}; '
+        f"sleep {gap:.2f}; done; echo typed {len(groups)}"
+    )
+    code, out = _bash(cmd, 240)
+    return f"exit={code}\n{out.strip()}"
+
+
+@mcp.tool()
+def vm_watch(name: str, seconds: int = 8, local_path: str = "") -> str:
+    """Tell a slow VM from a hung VM: screenshot, disk and CPU counters, twice."""
+    wait = max(3, min(int(seconds), 120))
+    first_md5, first_io, first_cpu = _sample_vm(name)
+    time.sleep(wait)
+    last_md5, last_io, last_cpu = _sample_vm(name)
+    moved = last_md5 != first_md5
+    disk = last_io - first_io
+    cpu = last_cpu - first_cpu
+    if moved and disk > 0:
+        verdict = "working: the screen changes and the disk moves"
+    elif disk > 0:
+        verdict = "working: disk moves, screen is static (it may draw on the passed-through GPU)"
+    elif moved:
+        verdict = "repainting only: the screen changes but the disk is idle"
+    elif cpu > 0:
+        verdict = "no change: hung, or a screen that waits for a key press"
+    else:
+        verdict = "idle or off"
+    lines = [
+        f"verdict: {verdict}",
+        f"screen: {'changed' if moved else 'identical'} ({first_md5[:8]} -> {last_md5[:8]})",
+        f"disk: {disk} requests in {wait}s",
+        f"cpu: {cpu / 1e9:.1f} CPU-seconds in {wait}s",
+    ]
+    if local_path:
+        lines.append(_download(f"/tmp/{name}-watch.png", local_path))
+    return "\n".join(lines)
+
+
+@mcp.tool()
+def win_exec(name: str, command: str, timeout_s: int = 30) -> str:
+    """Run one cmd.exe command inside Windows through the QEMU agent. No login needed."""
+    result, err = _win_exec(name, command, max(5, min(int(timeout_s), 120)))
+    if result is None:
+        return (
+            "no answer from the guest agent: " + err + "\n"
+            "Windows needs the QEMU guest agent service (qemu-ga) running."
+        )
+    body = result["out"].strip()
+    if result["err"].strip():
+        body += "\n[stderr] " + result["err"].strip()
+    return f"exit={result['exitcode']}\n{body}"
+
+
+@mcp.tool()
+def vm_safe_boot(name: str, enable: bool = True, reboot: bool = True) -> str:
+    """Set or clear Windows Safe Mode with one call, then restart the VM.
+
+    Uses the QEMU agent, so Windows must be up and the agent service running.
+    """
+    if enable:
+        command = "bcdedit /set {default} safeboot minimal"
+    else:
+        command = "bcdedit /deletevalue {default} safeboot"
+    result, err = _win_exec(name, command, 40)
+    if result is None:
+        return "the guest agent is needed for this tool: " + err
+    if result["exitcode"] != 0:
+        return f"bcdedit failed ({result['exitcode']}):\n{result['out']}{result['err']}"
+    if not reboot:
+        return "done. Safe Mode is set for the next start" if enable else "done. Safe Mode is cleared"
+    again, err = _win_exec(name, "shutdown /r /t 5 /f", 30)
+    if again is None:
+        return "setting saved, but the restart failed: " + err
+    return (
+        "Safe Mode is set. Windows restarts in 5 seconds"
+        if enable
+        else "Safe Mode is cleared. Windows restarts in 5 seconds"
+    )
+
+
+@mcp.tool()
+def vm_mount(name: str, path: str = "", unmount: bool = False) -> str:
+    """Mount the disk of a stopped VM read-only on this PC, then read its files.
+
+    Give `path` inside the Windows disk, for example
+    'Windows/System32/LogFiles/Srt/SrtTrail.txt'. Call with unmount=True to
+    release the disk before you start the VM again.
+    """
+    state = _MOUNTS.get(name)
+    if unmount:
+        if not state:
+            return "not mounted"
+        _bash(
+            f"{SUDO}umount {state['mnt']} 2>/dev/null; "
+            f"{SUDO}qemu-nbd -d {state['nbd']} >/dev/null 2>&1; "
+            f"{SUDO}rmdir {state['mnt']} 2>/dev/null; echo done"
+        )
+        _MOUNTS.pop(name, None)
+        return f"unmounted {name}"
+
+    if not state:
+        code, out = _run(f"{VIRSH} domstate {shlex.quote(name)}")
+        if "running" in out or "paused" in out:
+            return "shut the VM down first. A running VM keeps its disk open."
+        code, out = _run(f"{VIRSH} domblklist {shlex.quote(name)} --details")
+        disk = ""
+        for line in out.splitlines():
+            cols = line.split()
+            if len(cols) >= 4 and cols[1] == "disk" and "/" in cols[3]:
+                disk = cols[3]
+                break
+        if not disk:
+            return "no disk found in this VM:\n" + out.strip()
+        nbd = "/dev/nbd7"
+        for i in range(8):
+            cand = f"/dev/nbd{i}"
+            busy, part = _bash(f"lsblk -nro NAME {cand} 2>/dev/null | head -1")
+            if not part.strip():
+                nbd = cand
+                break
+        mnt = "/mnt/mcpvm-" + name
+        code, out = _bash(
+            f"{SUDO}modprobe nbd max_part=16; {SUDO}mkdir -p {mnt}; "
+            f"{SUDO}qemu-nbd -r -c {nbd} {shlex.quote(disk)}; sleep 1; "
+            f"lsblk -nro NAME,FSTYPE {nbd} | head -8",
+            60,
+        )
+        if "nbd" not in out:
+            return "could not attach the disk:\n" + out.strip()
+        part = ""
+        for i in range(1, 9):
+            cand = f"{nbd}p{i}"
+            _code, probe = _bash(
+                f"{SUDO}mount -o ro {cand} {mnt} 2>/dev/null; "
+                f"test -d {mnt}/Windows && echo yes; {SUDO}umount {mnt} 2>/dev/null"
+            )
+            if "yes" in probe:
+                part = cand
+                break
+        if not part:
+            _bash(f"{SUDO}qemu-nbd -d {nbd} >/dev/null 2>&1")
+            return "no Windows folder on any partition:\n" + out.strip()
+        _code, _probe = _bash(f"{SUDO}mount -o ro {part} {mnt} && echo mounted")
+        state = {"nbd": nbd, "mnt": mnt, "part": part}
+        _MOUNTS[name] = state
+
+    mnt = state["mnt"]
+    rel = (path or "").lstrip("/")
+    if ".." in rel:
+        return "a path may not contain .."
+    target = f"{mnt}/{rel}" if rel else mnt
+    q = shlex.quote(target)
+    code, out = _bash(
+        f"if [ -d {q} ]; then ls -la {q} | head -100; "
+        f"elif [ -f {q} ]; then head -c 60000 {q}; "
+        f"else echo missing: {q}; fi"
+    )
+    return f"mounted {state['part']} at {mnt}\nexit={code}\n{out.strip()}"
+
+
+@mcp.tool()
+def net_find(name: str) -> str:
+    """Find the IP address of one VM: guest agent, then DHCP lease, then ARP."""
+    for source in ("agent", "lease", "arp"):
+        code, out = _run(f"{VIRSH} domifaddr {shlex.quote(name)} --source {source}")
+        if code == 0 and "ipv4" in out:
+            return f"source={source}\n{out.strip()}"
+    code, listing = _run(f"{VIRSH} domiflist {shlex.quote(name)}")
+    mac = ""
+    model = ""
+    for line in listing.splitlines():
+        cols = line.split()
+        for col in cols:
+            if col.count(":") == 5:
+                mac = col
+        if len(cols) > 1 and cols[1] in {"user", "network", "bridge", "ethernet"}:
+            model = cols[1]
+    code, arp = _run("ip neigh")
+    for line in arp.splitlines():
+        if mac and mac.lower() in line.lower():
+            return f"source=arp mac={mac}\n{line.strip()}"
+    hint = ""
+    if model == "user":
+        hint = (
+            "\nThis VM uses user-mode networking (type 'user'). The guest gets "
+            "10.0.2.15 but the host can not reach it. Use a bridge or a libvirt "
+            "network to get an address here."
+        )
+    return f"no address yet (mac={mac or '?'}). The guest is not answering on the network.{hint}"
 
 
 # ---------- desktop of the second PC ----------
